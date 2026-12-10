@@ -1,0 +1,202 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include "DHT.h"
+
+// =================================
+// KONFIGURASI WIFI & CLOUDFLARE TUNNEL
+// =================================
+const char* WIFI_SSID = "NAMA WIFI SENDIRI";
+const char* WIFI_PASSWORD = "SANDI WIFI KAMU";
+// Pastikan diawali https:// dan diakhiri /api/sensor
+const char* SERVER_URL = "https://NAMA ACAK YANG DIBERIKAN TUNNEL.trycloudflare.com/api/sensor";
+
+// =================================
+// KONFIGURASI PIN
+// =================================
+#define DHTPIN 15
+#define DHTTYPE DHT11
+
+#define RELAY_PIN 21
+#define LED_PIN 18
+
+// =================================
+// KONFIGURASI SENSOR & KONTROL
+// =================================
+DHT dht(DHTPIN, DHTTYPE);
+
+float suhuOn = 31.0;
+float suhuOff = 30.0;
+
+float lembabOn = 75.0;
+float lembabOff = 70.0;
+
+bool modeManual = false;
+bool manualFanState = false;
+
+// Relay aktif LOW
+#define RELAY_ON LOW
+#define RELAY_OFF HIGH
+
+bool kipasMenyala = false;
+
+float parseJsonFloat(const String& json, const String& key, float fallback) {
+  int idx = json.indexOf("\"" + key + "\":");
+  if (idx == -1) return fallback;
+  int start = idx + key.length() + 3;
+  int end = start;
+  while (end < json.length() &&
+         (isDigit(json[end]) || json[end] == '.' || json[end] == '-')) {
+    end++;
+  }
+  if (end == start) return fallback;
+  return json.substring(start, end).toFloat();
+}
+
+// =================================
+// FUNGSI KIRIM DATA KE TUNNEL (HTTPS)
+// =================================
+void kirimKeDashboard(float suhu, float kelembapan, bool statusKipas, String kondisi) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi terputus, menghubungkan ulang...");
+    WiFi.reconnect();
+    return;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure(); // Wajib untuk koneksi HTTPS trycloudflare.com
+
+  HTTPClient http;
+  http.begin(client, SERVER_URL);
+  http.addHeader("Content-Type", "application/json");
+
+  unsigned long uptimeSec = millis() / 1000;
+
+  String payload = "{";
+  payload += "\"suhu\":" + String(suhu, 1) + ",";
+  payload += "\"kelembapan\":" + String(kelembapan, 1) + ",";
+  payload += "\"kipasMenyala\":" + String(statusKipas ? "true" : "false") + ",";
+  payload += "\"kondisi\":\"" + kondisi + "\",";
+  payload += "\"uptimeSec\":" + String(uptimeSec);
+  payload += "}";
+
+  int httpResponseCode = http.POST(payload);
+
+  if (httpResponseCode > 0) {
+    String response = http.getString();
+    Serial.print("HTTP POST Berhasil, Kode: ");
+    Serial.println(httpResponseCode);
+
+    if (response.indexOf("\"mode\":\"manual\"") != -1) {
+      modeManual = true;
+    } else if (response.indexOf("\"mode\":\"auto\"") != -1) {
+      modeManual = false;
+    }
+
+    if (response.indexOf("\"manualFan\":true") != -1) {
+      manualFanState = true;
+    } else if (response.indexOf("\"manualFan\":false") != -1) {
+      manualFanState = false;
+    }
+
+    suhuOn = parseJsonFloat(response, "suhuOn", suhuOn);
+    suhuOff = parseJsonFloat(response, "suhuOff", suhuOff);
+    lembabOn = parseJsonFloat(response, "lembabOn", lembabOn);
+    lembabOff = parseJsonFloat(response, "lembabOff", lembabOff);
+  } else {
+    Serial.print("HTTP POST Gagal, Error: ");
+    Serial.println(http.errorToString(httpResponseCode));
+  }
+
+  http.end();
+}
+
+// =================================
+// SETUP
+// =================================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+  digitalWrite(LED_PIN, LOW);
+
+  dht.begin();
+
+  Serial.println("================================");
+  Serial.println(" MONITORING KANDANG AYAM BROILER");
+  Serial.println(" Umur ayam: 1 - 7 hari");
+  Serial.println("================================");
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Menghubungkan ke WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi Terhubung! IP ESP32: " + WiFi.localIP().toString());
+
+  delay(2000);
+}
+
+// =================================
+// LOOP
+// =================================
+void loop() {
+  float suhu = dht.readTemperature();
+  float kelembapan = dht.readHumidity();
+
+  if (isnan(suhu) || isnan(kelembapan)) {
+    Serial.println("ERROR: Sensor DHT11 gagal dibaca!");
+
+    kipasMenyala = false;
+    digitalWrite(RELAY_PIN, RELAY_OFF);
+    digitalWrite(LED_PIN, LOW);
+
+    delay(2000);
+    return;
+  }
+
+  Serial.println("--------------------------------");
+  Serial.print("Suhu       : ");
+  Serial.print(suhu);
+  Serial.println(" C");
+
+  Serial.print("Kelembapan : ");
+  Serial.print(kelembapan);
+  Serial.println(" %");
+
+  if (modeManual) {
+    kipasMenyala = manualFanState;
+  } else {
+    if (suhu >= suhuOn || (kelembapan >= lembabOn && suhu >= suhuOff)) {
+      kipasMenyala = true;
+    } else if (suhu <= suhuOff && kelembapan <= lembabOff) {
+      kipasMenyala = false;
+    }
+  }
+
+  String kondisiStr =
+      (suhu >= suhuOn || kelembapan >= lembabOn) ? "PANAS / LEMBAP" : "NORMAL";
+
+  if (kipasMenyala) {
+    digitalWrite(RELAY_PIN, RELAY_ON);
+    digitalWrite(LED_PIN, HIGH);
+
+    Serial.println("KIPAS   : MENYALA");
+    Serial.println("LED     : MENYALA");
+  } else {
+    digitalWrite(RELAY_PIN, RELAY_OFF);
+    digitalWrite(LED_PIN, LOW);
+
+    Serial.println("KIPAS   : MATI");
+    Serial.println("LED     : MATI");
+  }
+
+  kirimKeDashboard(suhu, kelembapan, kipasMenyala, kondisiStr);
+
+  Serial.println("--------------------------------");
+  delay(2000);
+}
